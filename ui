@@ -1,0 +1,672 @@
+import sys
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QPushButton, QLabel, QGroupBox, QTextEdit, QTableWidget,
+    QTableWidgetItem, QFileDialog, QSpinBox, QComboBox, QDialog
+)
+from PyQt5.QtCore import Qt, QTimer, QPoint
+from PyQt5.QtGui import QImage, QPixmap, QPainter, QPen, QColor
+import numpy as np
+import cv2
+import datetime
+import csv
+
+class CoordinateDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Координаты")
+        self.setFixedSize(500, 300)
+        self.parent = parent
+        
+        self.init_ui()
+        
+    def init_ui(self):
+        layout = QVBoxLayout()
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(10)
+        
+        # Таблица координат
+        self.table = QTableWidget()
+        self.table.setColumnCount(5)
+        self.table.setRowCount(1)
+        self.table.setHorizontalHeaderLabels(["", "X", "Y", "Z", "Схват"])
+        self.table.setVerticalHeaderLabels(["Позиция"])
+        
+        # Установка ширины столбцов
+        self.table.setColumnWidth(0, 80)
+        for col in range(1, 5):
+            self.table.setColumnWidth(col, 70)
+        
+        # Добавляем пустые ячейки
+        for col in range(1, 5):
+            self.table.setItem(0, col, QTableWidgetItem(""))
+        
+        # Поле для имени файла
+        file_layout = QHBoxLayout()
+        file_layout.addWidget(QLabel("Файл:"))
+        self.file_label = QLabel("не выбран")
+        self.file_label.setStyleSheet("color: #666;")
+        file_layout.addWidget(self.file_label)
+        file_layout.addStretch()
+        
+        # Кнопки управления
+        btn_layout = QHBoxLayout()
+        self.clear_btn = QPushButton("Очистить")
+        self.clear_btn.setStyleSheet("background: #f5f5f5;")
+        self.add_btn = QPushButton("Добавить")
+        self.add_btn.setStyleSheet("background: #e0e0e0;")
+        self.save_btn = QPushButton("Сохранить")
+        self.save_btn.setStyleSheet("background: #e3f2fd;")
+        self.load_btn = QPushButton("Загрузить")
+        self.load_btn.setStyleSheet("background: #e8f5e9;")
+        
+        btn_layout.addWidget(self.clear_btn)
+        btn_layout.addWidget(self.add_btn)
+        btn_layout.addWidget(self.save_btn)
+        btn_layout.addWidget(self.load_btn)
+        
+        # Подключение сигналов
+        self.clear_btn.clicked.connect(self.clear_points)
+        self.add_btn.clicked.connect(self.add_point)
+        self.save_btn.clicked.connect(self.save_to_file)
+        self.load_btn.clicked.connect(self.load_from_file)
+        
+        # Компоновка
+        layout.addWidget(self.table)
+        layout.addLayout(file_layout)
+        layout.addLayout(btn_layout)
+        
+        self.setLayout(layout)
+    
+    def clear_points(self):
+        """Очистка таблицы"""
+        self.table.setRowCount(1)
+        for col in range(1, 5):
+            self.table.setItem(0, col, QTableWidgetItem(""))
+    
+    def add_point(self):
+        """Добавление новой строки"""
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        self.table.setVerticalHeaderItem(row, QTableWidgetItem(f"Поз.{row+1}"))
+        for col in range(1, 5):
+            self.table.setItem(row, col, QTableWidgetItem(""))
+    
+    def save_to_file(self):
+        """Сохранение в файл"""
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Сохранить координаты",
+            "",
+            "CSV (*.csv)"
+        )
+        
+        if file_path:
+            try:
+                with open(file_path, 'w', newline='', encoding='utf-8') as file:
+                    writer = csv.writer(file)
+                    for row in range(self.table.rowCount()):
+                        row_data = [
+                            self.table.item(row, col).text() if self.table.item(row, col) else ""
+                            for col in range(1, 5)
+                        ]
+                        writer.writerow(row_data)
+                self.file_label.setText(file_path.split('/')[-1])
+                self.parent.log(f"Координаты сохранены: {file_path}")
+            except Exception as e:
+                self.parent.log(f"Ошибка: {str(e)}")
+    
+    def load_from_file(self):
+        """Загрузка из файла"""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Загрузить координаты",
+            "",
+            "CSV (*.csv)"
+        )
+        
+        if file_path:
+            try:
+                with open(file_path, 'r', encoding='utf-8') as file:
+                    reader = csv.reader(file)
+                    rows = list(reader)
+                
+                self.table.setRowCount(len(rows))
+                for row_idx, row in enumerate(rows):
+                    self.table.setVerticalHeaderItem(row_idx, QTableWidgetItem(f"Поз.{row_idx+1}"))
+                    for col_idx in range(4):
+                        if col_idx < len(row):
+                            self.table.setItem(row_idx, col_idx+1, QTableWidgetItem(row[col_idx]))
+                
+                self.file_label.setText(file_path.split('/')[-1])
+                self.parent.log(f"Координаты загружены: {file_path}")
+            except Exception as e:
+                self.parent.log(f"Ошибка: {str(e)}")
+
+class JoystickWidget(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(180, 180)
+        self.center = QPoint(90, 90)
+        self.radius = 70
+        self.handle_radius = 15
+        self.handle_pos = self.center
+        self.is_dragging = False
+        self.max_offset = self.radius - self.handle_radius
+        self.move_mode = "Move L"
+        self.parent = parent
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        
+        # Фон джойстика
+        painter.setPen(QPen(QColor(200, 200, 200), 2))
+        painter.setBrush(QColor(240, 240, 240))
+        painter.drawEllipse(self.center, self.radius, self.radius)
+        
+        # Ручка джойстика
+        painter.setPen(QPen(QColor(70, 130, 180), 2))
+        painter.setBrush(QColor(100, 150, 200))
+        painter.drawEllipse(self.handle_pos, self.handle_radius, self.handle_radius)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.is_dragging = True
+            self.update_handle_pos(event.pos())
+
+    def mouseMoveEvent(self, event):
+        if self.is_dragging:
+            self.update_handle_pos(event.pos())
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.is_dragging = False
+            self.handle_pos = self.center
+            self.update()
+            self.parent.log("Джойстик: центр")
+
+    def update_handle_pos(self, pos):
+        offset = pos - self.center
+        distance = (offset.x()**2 + offset.y()**2)**0.5
+        
+        if distance > self.max_offset:
+            offset = offset * (self.max_offset / distance)
+        
+        self.handle_pos = self.center + offset
+        self.update()
+        
+        x_percent = offset.x() / self.max_offset
+        y_percent = -offset.y() / self.max_offset
+        
+        if self.move_mode == "Move L":
+            self.parent.log(f"Линейное: X={x_percent:.2f}, Y={y_percent:.2f}")
+        else:
+            self.parent.log(f"Суставное: J1={x_percent:.2f}, J2={y_percent:.2f}")
+
+class RobotControlGUI(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Управление роботом")
+        self.setGeometry(100, 100, 1200, 800)
+        
+        self.robot_status = "Выключен"
+        self.gripper_state = 0
+        self.move_mode = "Move L"
+        self.logs = []
+        self.program_points = []
+        
+        self.init_ui()
+        
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.update_status)
+        self.timer.start(100)
+        
+        self.video_timer = QTimer(self)
+        self.video_timer.timeout.connect(self.update_video)
+        self.video_timer.start(30)
+
+    def init_ui(self):
+        central_widget = QWidget()
+        self.setCentralWidget(central_widget)
+        main_layout = QHBoxLayout(central_widget)
+        main_layout.setContentsMargins(10, 10, 10, 10)
+        main_layout.setSpacing(10)
+        
+        # Левая панель
+        left_panel = QVBoxLayout()
+        left_panel.setSpacing(10)
+        
+        # Группа управления
+        control_group = QGroupBox("Управление")
+        control_layout = QVBoxLayout()
+        control_layout.setSpacing(8)
+        
+        self.power_btn = QPushButton("Включить")
+        self.power_btn.setStyleSheet("""
+            QPushButton {
+                background: #4CAF50;
+                color: white;
+                border: none;
+                padding: 8px;
+                border-radius: 4px;
+            }
+            QPushButton:hover { background: #45a049; }
+        """)
+        self.power_btn.clicked.connect(self.toggle_power)
+        
+        self.pause_btn = QPushButton("Пауза")
+        self.pause_btn.setStyleSheet("""
+            QPushButton {
+                background: #FFC107;
+                color: black;
+                border: none;
+                padding: 8px;
+                border-radius: 4px;
+            }
+            QPushButton:hover { background: #e6b800; }
+        """)
+        self.pause_btn.clicked.connect(self.pause_robot)
+        self.pause_btn.setEnabled(False)
+        
+        self.emergency_btn = QPushButton("СТОП")
+        self.emergency_btn.setStyleSheet("""
+            QPushButton {
+                background: #F44336;
+                color: white;
+                border: none;
+                padding: 8px;
+                border-radius: 4px;
+                font-weight: bold;
+            }
+            QPushButton:hover { background: #d32f2f; }
+        """)
+        self.emergency_btn.clicked.connect(self.emergency_stop)
+        
+        control_layout.addWidget(self.power_btn)
+        control_layout.addWidget(self.pause_btn)
+        control_layout.addWidget(self.emergency_btn)
+        
+        # Кнопка программирования координат
+        self.coord_btn = QPushButton("Координаты")
+        self.coord_btn.setStyleSheet("""
+            QPushButton {
+                background: #2196F3;
+                color: white;
+                border: none;
+                padding: 8px;
+                border-radius: 4px;
+            }
+            QPushButton:hover { background: #0b7dda; }
+        """)
+        self.coord_btn.clicked.connect(self.show_coordinate_dialog)
+        control_layout.addWidget(self.coord_btn)
+        
+        # Группа джойстика
+        joystick_group = QGroupBox("Ручное управление")
+        joystick_layout = QVBoxLayout()
+        
+        self.move_mode_combo = QComboBox()
+        self.move_mode_combo.addItems(["Линейное (Move L)", "Суставное (Move J)"])
+        self.move_mode_combo.setStyleSheet("""
+            QComboBox {
+                padding: 5px;
+                border: 1px solid #ddd;
+                border-radius: 4px;
+            }
+        """)
+        self.move_mode_combo.currentIndexChanged.connect(self.change_move_mode)
+        
+        self.joystick = JoystickWidget(self)
+        
+        self.gripper_btn = QPushButton("Схват: Открыт (0)")
+        self.gripper_btn.setStyleSheet("""
+            QPushButton {
+                background: #9E9E9E;
+                color: white;
+                border: none;
+                padding: 8px;
+                border-radius: 4px;
+            }
+            QPushButton:hover { background: #757575; }
+        """)
+        self.gripper_btn.clicked.connect(self.toggle_gripper)
+        
+        joystick_layout.addWidget(self.move_mode_combo)
+        joystick_layout.addWidget(self.joystick, 0, Qt.AlignHCenter)
+        joystick_layout.addWidget(self.gripper_btn)
+        
+        joystick_group.setLayout(joystick_layout)
+        control_layout.addWidget(joystick_group)
+        control_group.setLayout(control_layout)
+        left_panel.addWidget(control_group)
+        
+        # Группа состояния
+        status_group = QGroupBox("Состояние")
+        status_layout = QVBoxLayout()
+        
+        self.status_light = QLabel()
+        self.status_light.setFixedSize(40, 40)
+        self.status_light.setStyleSheet("background-color: gray; border-radius: 20px;")
+        
+        self.coords_label = QLabel("Позиция: X=0.0, Y=0.0, Z=0.0, Rz=0.0")
+        self.coords_label.setStyleSheet("color: #333;")
+        self.temp_label = QLabel("Температура: 25°C")
+        self.temp_label.setStyleSheet("color: #333;")
+        
+        status_layout.addWidget(self.status_light, 0, Qt.AlignHCenter)
+        status_layout.addWidget(self.coords_label)
+        status_layout.addWidget(self.temp_label)
+        
+        status_group.setLayout(status_layout)
+        left_panel.addWidget(status_group)
+        
+        # Группа логов
+        log_group = QGroupBox("Логи")
+        log_layout = QVBoxLayout()
+        
+        self.log_text = QTextEdit()
+        self.log_text.setReadOnly(True)
+        self.log_text.setStyleSheet("""
+            QTextEdit {
+                background: #f9f9f9;
+                border: 1px solid #ddd;
+                border-radius: 4px;
+                padding: 5px;
+                font-family: monospace;
+            }
+        """)
+        
+        self.save_log_btn = QPushButton("Сохранить")
+        self.save_log_btn.setStyleSheet("""
+            QPushButton {
+                background: #607D8B;
+                color: white;
+                border: none;
+                padding: 6px;
+                border-radius: 4px;
+            }
+            QPushButton:hover { background: #455A64; }
+        """)
+        self.save_log_btn.clicked.connect(self.save_logs)
+        
+        log_layout.addWidget(self.log_text)
+        log_layout.addWidget(self.save_log_btn)
+        
+        log_group.setLayout(log_layout)
+        left_panel.addWidget(log_group)
+        
+        # Правая панель
+        right_panel = QVBoxLayout()
+        right_panel.setSpacing(10)
+        
+        # Группа программы
+        program_group = QGroupBox("Программа")
+        program_layout = QVBoxLayout()
+        
+        self.points_table = QTableWidget()
+        self.points_table.setColumnCount(5)
+        self.points_table.setHorizontalHeaderLabels(["X", "Y", "Z", "Rz", "Схват"])
+        self.points_table.setStyleSheet("""
+            QTableWidget {
+                border: 1px solid #ddd;
+                border-radius: 4px;
+            }
+            QHeaderView::section {
+                background: #e0e0e0;
+                padding: 5px;
+                border: none;
+            }
+        """)
+        
+        btn_layout = QHBoxLayout()
+        self.add_point_btn = QPushButton("+")
+        self.add_point_btn.setStyleSheet("""
+            QPushButton {
+                background: #E0E0E0;
+                border: none;
+                padding: 5px 10px;
+                border-radius: 4px;
+            }
+            QPushButton:hover { background: #BDBDBD; }
+        """)
+        self.add_point_btn.clicked.connect(self.add_point)
+        
+        self.clear_btn = QPushButton("Очистить")
+        self.clear_btn.setStyleSheet("""
+            QPushButton {
+                background: #E0E0E0;
+                border: none;
+                padding: 5px 10px;
+                border-radius: 4px;
+            }
+            QPushButton:hover { background: #BDBDBD; }
+        """)
+        self.clear_btn.clicked.connect(self.clear_points)
+        
+        self.load_program_btn = QPushButton("Загрузить")
+        self.load_program_btn.setStyleSheet("""
+            QPushButton {
+                background: #BBDEFB;
+                border: none;
+                padding: 5px 10px;
+                border-radius: 4px;
+            }
+            QPushButton:hover { background: #90CAF9; }
+        """)
+        self.load_program_btn.clicked.connect(self.load_program)
+        
+        self.run_program_btn = QPushButton("Старт")
+        self.run_program_btn.setStyleSheet("""
+            QPushButton {
+                background: #C8E6C9;
+                border: none;
+                padding: 5px 10px;
+                border-radius: 4px;
+            }
+            QPushButton:hover { background: #A5D6A7; }
+        """)
+        self.run_program_btn.clicked.connect(self.run_program)
+        
+        btn_layout.addWidget(self.add_point_btn)
+        btn_layout.addWidget(self.clear_btn)
+        btn_layout.addWidget(self.load_program_btn)
+        btn_layout.addWidget(self.run_program_btn)
+        
+        loop_layout = QHBoxLayout()
+        loop_layout.addWidget(QLabel("Циклы:"))
+        
+        self.loop_spin = QSpinBox()
+        self.loop_spin.setMinimum(1)
+        self.loop_spin.setValue(1)
+        self.loop_spin.setStyleSheet("""
+            QSpinBox {
+                padding: 3px;
+                border: 1px solid #ddd;
+                border-radius: 4px;
+            }
+        """)
+        
+        loop_layout.addWidget(self.loop_spin)
+        
+        program_layout.addWidget(self.points_table)
+        program_layout.addLayout(btn_layout)
+        program_layout.addLayout(loop_layout)
+        
+        program_group.setLayout(program_layout)
+        right_panel.addWidget(program_group)
+        
+        # Группа видео
+        video_group = QGroupBox("Камера")
+        video_layout = QVBoxLayout()
+        
+        self.video_label = QLabel()
+        self.video_label.setFixedSize(640, 480)
+        self.video_label.setStyleSheet("background-color: black; border-radius: 4px;")
+        
+        video_layout.addWidget(self.video_label)
+        video_group.setLayout(video_layout)
+        right_panel.addWidget(video_group)
+        
+        main_layout.addLayout(left_panel, 40)
+        main_layout.addLayout(right_panel, 60)
+
+    def show_coordinate_dialog(self):
+        dialog = CoordinateDialog(self)
+        dialog.exec_()
+
+    def toggle_power(self):
+        if self.robot_status == "Выключен":
+            self.robot_status = "Включен"
+            self.power_btn.setText("Выключить")
+            self.pause_btn.setEnabled(True)
+            self.log("Робот включен")
+            self.update_status_light("green")
+        else:
+            self.robot_status = "Выключен"
+            self.power_btn.setText("Включить")
+            self.pause_btn.setEnabled(False)
+            self.log("Робот выключен")
+            self.update_status_light("gray")
+
+    def pause_robot(self):
+        if self.robot_status == "Пауза":
+            self.robot_status = "Включен"
+            self.pause_btn.setText("Пауза")
+            self.log("Продолжение работы")
+            self.update_status_light("green")
+        else:
+            self.robot_status = "Пауза"
+            self.pause_btn.setText("Продолжить")
+            self.log("Пауза")
+            self.update_status_light("yellow")
+
+    def emergency_stop(self):
+        self.robot_status = "Авария"
+        self.log("АВАРИЯ! СТОП!")
+        self.update_status_light("red")
+
+    def toggle_gripper(self):
+        self.gripper_state = 1 - self.gripper_state
+        state = "Закрыт" if self.gripper_state else "Открыт"
+        self.gripper_btn.setText(f"Схват: {state} ({self.gripper_state})")
+        self.log(f"Схват {state.lower()}")
+
+    def change_move_mode(self, index):
+        self.move_mode = "Move L" if index == 0 else "Move J"
+        self.joystick.move_mode = self.move_mode
+        self.log(f"Режим: {self.move_mode}")
+
+    def update_status(self):
+        if self.robot_status == "Включен":
+            self.coords_label.setText(f"Позиция: X={np.random.uniform(0, 100):.1f}, Y={np.random.uniform(0, 100):.1f}, Z={np.random.uniform(0, 50):.1f}, Rz={np.random.uniform(0, 360):.1f}")
+            self.temp_label.setText(f"Температура: {np.random.randint(25, 45)}°C")
+
+    def update_status_light(self, color):
+        colors = {
+            "gray": "#9E9E9E",
+            "green": "#4CAF50",
+            "blue": "#2196F3",
+            "yellow": "#FFEB3B",
+            "red": "#F44336"
+        }
+        self.status_light.setStyleSheet(f"background-color: {colors[color]}; border-radius: 20px;")
+
+    def update_video(self):
+        img = np.zeros((480, 640, 3), dtype=np.uint8)
+        cv2.putText(img, "Видео с камеры", (50, 240), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        qimg = QImage(img.data, img.shape[1], img.shape[0], QImage.Format_RGB888).rgbSwapped()
+        self.video_label.setPixmap(QPixmap.fromImage(qimg))
+
+    def log(self, message):
+        timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+        log_entry = f"[{timestamp}] {message}"
+        self.logs.append(log_entry)
+        self.log_text.append(log_entry)
+
+    def save_logs(self):
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, 
+            "Сохранить логи", 
+            "", 
+            "Текстовые файлы (*.txt)"
+        )
+        if file_path:
+            try:
+                with open(file_path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(self.logs))
+                self.log(f"Логи сохранены: {file_path}")
+            except Exception as e:
+                self.log(f"Ошибка: {str(e)}")
+
+    def add_point(self):
+        point = [
+            round(np.random.uniform(0, 100), 2), 
+            round(np.random.uniform(0, 100), 2),
+            round(np.random.uniform(0, 50), 2), 
+            round(np.random.uniform(0, 360), 2), 
+            np.random.randint(0, 2)
+        ]
+        self.program_points.append(point)
+        self.update_points_table()
+        self.log(f"Точка добавлена: X={point[0]}, Y={point[1]}, Z={point[2]}, Rz={point[3]}, Gripper={point[4]}")
+
+    def clear_points(self):
+        self.program_points = []
+        self.points_table.setRowCount(0)
+        self.log("Программа очищена")
+
+    def load_program(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, 
+            "Загрузить программу", 
+            "", 
+            "CSV (*.csv)"
+        )
+        if file_path:
+            try:
+                with open(file_path, "r", encoding="utf-8") as f:
+                    reader = csv.reader(f)
+                    self.program_points = [list(map(float, row[:4])) + [int(row[4])] for row in reader]
+                self.update_points_table()
+                self.log(f"Программа загружена: {file_path}")
+            except Exception as e:
+                self.log(f"Ошибка: {str(e)}")
+
+    def run_program(self):
+        if not self.program_points:
+            self.log("Ошибка: нет точек программы!")
+            return
+        
+        self.log(f"Запуск программы (циклов: {self.loop_spin.value()})")
+        self.update_status_light("green")
+
+    def update_points_table(self):
+        self.points_table.setRowCount(len(self.program_points))
+        for i, point in enumerate(self.program_points):
+            for j, val in enumerate(point):
+                self.points_table.setItem(i, j, QTableWidgetItem(str(val)))
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setStyle('Fusion')  # Современный стиль Qt
+    
+    # Настройка палитры для светлой темы
+    palette = app.palette()
+    palette.setColor(palette.Window, QColor(240, 240, 240))
+    palette.setColor(palette.WindowText, QColor(50, 50, 50))
+    palette.setColor(palette.Base, QColor(255, 255, 255))
+    palette.setColor(palette.AlternateBase, QColor(240, 240, 240))
+    palette.setColor(palette.ToolTipBase, QColor(255, 255, 220))
+    palette.setColor(palette.ToolTipText, QColor(0, 0, 0))
+    palette.setColor(palette.Text, QColor(30, 30, 30))
+    palette.setColor(palette.Button, QColor(240, 240, 240))
+    palette.setColor(palette.ButtonText, QColor(50, 50, 50))
+    palette.setColor(palette.BrightText, QColor(255, 0, 0))
+    palette.setColor(palette.Highlight, QColor(70, 130, 180))
+    palette.setColor(palette.HighlightedText, QColor(255, 255, 255))
+    app.setPalette(palette)
+    
+    window = RobotControlGUI()
+    window.show()
+    sys.exit(app.exec_())
